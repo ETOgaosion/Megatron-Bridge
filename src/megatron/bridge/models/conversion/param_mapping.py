@@ -969,6 +969,17 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
         normalized_param = self._normalize_expert_param_name(self.megatron_param)
         _, target_param = get_module_and_param_from_name(megatron_module, normalized_param)
 
+        # Determine the target parameter's per-tensor-parallel-rank (TP-local)
+        # shape. Under Megatron-FSDP the parameter is a DTensor whose *global* shape
+        # already spans the tensor-parallel dimension, so the TP-local shape lives
+        # on ``orig_param``; otherwise the parameter is already TP-local. This shape
+        # is used both to compute the expected (padded) full size below and as the
+        # per-rank output shape for the scatter.
+        if isinstance(target_param, DTensor):
+            output_shape = target_param.orig_param.shape
+        else:
+            output_shape = target_param.shape
+
         # On rank 0, check for divisibility and split
         if self.tp_rank == 0:
             if hf_weights is None:
@@ -988,7 +999,10 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
                 hf_weights = hf_weights.to(target_param.dtype)
 
             actual_dim0_size = hf_weights.shape[0]
-            expect_dim0_size = target_param.shape[0] * self.tp_size
+            # Use the TP-local dim-0 (``output_shape``) rather than
+            # ``target_param.shape[0]`` so we don't double-count tp_size for DTensor
+            # (Megatron-FSDP) params whose global shape already spans the TP dim.
+            expect_dim0_size = output_shape[0] * self.tp_size
             if actual_dim0_size != expect_dim0_size:
                 assert self.megatron_param in {"embedding.word_embeddings.weight", "output_layer.weight"}, (
                     f"{hf_weights.shape=} {target_param.shape=} {self.tp_size=} {self.megatron_param=} {self.hf_param=}"
@@ -1005,10 +1019,6 @@ class ColumnParallelMapping(MegatronParamMapping[torch.Tensor]):
         else:
             splits = None
 
-        if isinstance(target_param, DTensor):
-            output_shape = target_param.orig_param.shape
-        else:
-            output_shape = target_param.shape
         # Scatter to all ranks. Each rank gets its sharded shape from its module.
         return self.scatter_to_tp_ranks(
             splits,
